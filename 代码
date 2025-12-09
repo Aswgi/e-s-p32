@@ -1,0 +1,351 @@
+/*
+  esp32_s3_repeater.ino
+  一个面向家庭/授权环境的“中继器/扩展器”原型（Arduino-ESP32 草稿）。
+  - 支持 AP + STA（AP SSID/password 可配置）
+  - Web 配置页（访问 AP 后打开 http://192.168.4.1/ 即可）
+  - 0.96" SSD1306 I2C OLED 显示：AP SSID、已连接客户端数、上游 RSSI、简单测速、并可显示 Wi-Fi 密码
+  - 配置使用 Preferences 存储（NVS）
+  - 注：此程序为被动/合规用途，务必仅在你有授权的网络和设备上使用。
+  - 注意：ESP32 的 AP->STA 转发（NAT）在不同 core 版本可能不相同。如客户端不能上网，请参阅 README 中的说明以切换到 ESP-IDF NAT 实现。
+
+  依赖库（在 Arduino IDE / PlatformIO 中安装）:
+  - WiFi (核心)
+  - WebServer (核心)
+  - Preferences (核心)
+  - Adafruit SSD1306 (用于 0.96" OLED，或其他兼容 SSD1306 库)
+  - Adafruit GFX
+
+  OLED 常用 I2C 引脚（如不确定，默认使用）:
+   - SDA = GPIO21
+   - SCL = GPIO22
+  如果你的板子/模块用不同引脚，请在 OLED 初始化处修改。
+
+  使用说明见 README.md（下方同目录提供）。
+*/
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+// === 配置与宏 ===
+#define OLED_SDA_PIN 21
+#define OLED_SCL_PIN 22
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET    -1
+
+// Web server on port 80
+WebServer server(80);
+Preferences prefs;
+
+// OLED 对象
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+// 默认值（首次使用时）
+const char* DEFAULT_AP_SSID = "ESP32_Extender";
+const char* DEFAULT_AP_PASS = "esp32extender"; // min 8 chars for WPA2
+const bool DEFAULT_SHOW_PASSWORD = true;
+const bool DEFAULT_ENABLE_SPEEDTEST = false;
+const char* DEFAULT_SPEEDTEST_URL = "http://example.com/"; // 占位，测速需用户提供可下载的资源
+
+// 状态存储
+String upstream_ssid = "";
+String upstream_pass = "";
+String ap_ssid = DEFAULT_AP_SSID;
+String ap_pass = DEFAULT_AP_PASS;
+bool show_password = DEFAULT_SHOW_PASSWORD;
+bool enable_speedtest = DEFAULT_ENABLE_SPEEDTEST;
+String speedtest_url = DEFAULT_SPEEDTEST_URL;
+
+unsigned long lastDisplayUpdate = 0;
+const unsigned long DISPLAY_UPDATE_MS = 1000;
+
+// 测速统计（简单实现：HTTP GET 下载若干字节测速）
+float last_download_speed_kbps = 0.0;
+
+// 保存上一次软AP连接数
+int last_station_count = 0;
+
+// helper: 保存配置到 NVS
+void saveConfig() {
+  prefs.begin("repeater", false);
+  prefs.putString("up_ssid", upstream_ssid);
+  prefs.putString("up_pass", upstream_pass);
+  prefs.putString("ap_ssid", ap_ssid);
+  prefs.putString("ap_pass", ap_pass);
+  prefs.putBool("show_pass", show_password);
+  prefs.putBool("enable_speed", enable_speedtest);
+  prefs.putString("speed_url", speedtest_url);
+  prefs.end();
+}
+
+// helper: 从 NVS 读取配置
+void loadConfig() {
+  prefs.begin("repeater", true);
+  upstream_ssid = prefs.getString("up_ssid", "");
+  upstream_pass = prefs.getString("up_pass", "");
+  ap_ssid = prefs.getString("ap_ssid", DEFAULT_AP_SSID);
+  ap_pass = prefs.getString("ap_pass", DEFAULT_AP_PASS);
+  show_password = prefs.getBool("show_pass", DEFAULT_SHOW_PASSWORD);
+  enable_speedtest = prefs.getBool("enable_speed", DEFAULT_ENABLE_SPEEDTEST);
+  speedtest_url = prefs.getString("speed_url", DEFAULT_SPEEDTEST_URL);
+  prefs.end();
+}
+
+// 简单 HTML 表单用于配置（注意：这只是演示页，没有做强认证）
+const char* html_form = R"rawliteral(
+<!DOCTYPE html><html>
+<head><meta charset="utf-8"><title>ESP32 Repeater Config</title></head>
+<body>
+<h2>ESP32 Repeater 配置</h2>
+<form method="POST" action="/save">
+  <h3>上游 Wi-Fi（Station）</h3>
+  SSID:<br><input type="text" name="up_ssid" value="%UP_SSID%"><br>
+  密码:<br><input type="text" name="up_pass" value="%UP_PASS%"><br>
+  <h3>本地 AP</h3>
+  AP SSID:<br><input type="text" name="ap_ssid" value="%AP_SSID%"><br>
+  AP 密码:<br><input type="text" name="ap_pass" value="%AP_PASS%"><br>
+  <input type="checkbox" name="show_pass" %SHOW_PASS%> 在 OLED 上显示密码<br>
+  <input type="checkbox" name="enable_speed" %ENABLE_SPEED%> 启用测速（会使用网络流量）<br>
+  测速 URL:<br><input type="text" name="speed_url" value="%SPEED_URL%"><br><br>
+  <input type="submit" value="保存并连接">
+</form>
+<p>注意：为安全考虑请不要在公共场合暴露密码。此页面没有加密或认证，仅适合家庭/受控环境。</p>
+</body></html>
+)rawliteral";
+
+// Helper to replace placeholders in html_form
+String processor(const String &templateStr) {
+  String s = templateStr;
+  s.replace("%UP_SSID%", upstream_ssid);
+  s.replace("%UP_PASS%", upstream_pass);
+  s.replace("%AP_SSID%", ap_ssid);
+  s.replace("%AP_PASS%", ap_pass);
+  s.replace("%SHOW_PASS%", show_password ? "checked" : "");
+  s.replace("%ENABLE_SPEED%", enable_speedtest ? "checked" : "");
+  s.replace("%SPEED_URL%", speedtest_url);
+  return s;
+}
+
+// Web handlers
+void handleRoot() {
+  server.send(200, "text/html", processor(html_form));
+}
+
+void handleSave() {
+  if (server.method() != HTTP_POST) {
+    server.send(405, "text/plain", "Method Not Allowed");
+    return;
+  }
+  // 获取参数
+  if (server.hasArg("up_ssid")) upstream_ssid = server.arg("up_ssid");
+  if (server.hasArg("up_pass")) upstream_pass = server.arg("up_pass");
+  if (server.hasArg("ap_ssid")) ap_ssid = server.arg("ap_ssid");
+  if (server.hasArg("ap_pass")) ap_pass = server.arg("ap_pass");
+  show_password = server.hasArg("show_pass");
+  enable_speedtest = server.hasArg("enable_speed");
+  if (server.hasArg("speed_url")) speedtest_url = server.arg("speed_url");
+
+  saveConfig();
+
+  // 反馈并重启以应用新配置（更简单可靠）
+  String resp = "<html><body><h3>已保存配置，设备将重启并尝试连接上游 Wi-Fi。</h3>"
+                "<p>如果需要，重新连接到 AP 后访问此页面修改设置。</p></body></html>";
+  server.send(200, "text/html", resp);
+
+  delay(1000);
+  ESP.restart();
+}
+
+// 启动 Web 配置页面（在 SoftAP 上）
+void startWebServer() {
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/save", HTTP_POST, handleSave);
+  server.begin();
+}
+
+// 启动 SoftAP
+void startSoftAP() {
+  // AP 隐私参数：WPA2
+  WiFi.softAP(ap_ssid.c_str(), ap_pass.c_str());
+  delay(200);
+  IPAddress apIP = WiFi.softAPIP(); // 默认 192.168.4.1
+  Serial.printf("SoftAP started: %s (IP %s)\n", ap_ssid.c_str(), apIP.toString().c_str());
+  startWebServer();
+}
+
+// 连接上游 STA
+void startStation() {
+  if (upstream_ssid.length() == 0) {
+    Serial.println("No upstream SSID configured.");
+    return;
+  }
+  WiFi.mode(WIFI_MODE_APSTA); // AP + STA
+  WiFi.begin(upstream_ssid.c_str(), upstream_pass.c_str());
+  Serial.printf("Connecting to upstream SSID: %s ...\n", upstream_ssid.c_str());
+
+  unsigned long start = millis();
+  const unsigned long TIMEOUT = 30000;
+  while (WiFi.status() != WL_CONNECTED && millis() - start < TIMEOUT) {
+    delay(500);
+    Serial.print(".");
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nConnected to upstream Wi-Fi.");
+    Serial.printf("STA IP: %s, Gateway: %s\n", WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str());
+  } else {
+    Serial.println("\nFailed to connect to upstream within timeout.");
+  }
+}
+
+// 简单测速：下载测速 URL 指定的文件，测量下载速度（KB/s）
+// 注意：测速会消耗网络流量，且仅用于估算
+float doSpeedTest(const String &url) {
+  if (url.length() == 0) return 0.0;
+  HTTPClient http;
+  http.begin(url);
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    http.end();
+    return 0.0;
+  }
+  unsigned long start = millis();
+  WiFiClient *stream = http.getStreamPtr();
+  size_t total = 0;
+  const size_t BUF_SZ = 1024;
+  uint8_t buf[BUF_SZ];
+  while (stream->available()) {
+    int r = stream->readBytes(buf, min((size_t)stream->available(), BUF_SZ));
+    if (r <= 0) break;
+    total += r;
+    // 保护：如果文件过大，限制最大读取
+    if (total > 2000000UL) break;
+  }
+  unsigned long endt = millis();
+  http.end();
+  unsigned long ms = max(1UL, endt - start);
+  float kbps = (total / 1024.0) / (ms / 1000.0); // KB/s
+  return kbps;
+}
+
+// OLED 更新
+void updateDisplay() {
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C, false, false)) {
+    // 如果无法初始化, 尝试用默认构造（有些平台需不同构造参数）
+    // 但我们在 setup 中已完成初始化，这里仅防御性代码
+  }
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+
+  // 行 1: AP SSID
+  display.setCursor(0, 0);
+  display.printf("AP: %s", ap_ssid.c_str());
+
+  // 行 2: 上游 SSID（缩略）
+  display.setCursor(0, 12);
+  display.printf("Up: %s", upstream_ssid.length() ? upstream_ssid.c_str() : "None");
+
+  // 行 3: 客户端数与 RSSI
+  int clients = WiFi.softAPgetStationNum();
+  int rssi = WiFi.RSSI();
+  display.setCursor(0, 24);
+  display.printf("Clients: %d  RSSI: %d", clients, rssi);
+
+  // 行 4-5: 显示密码或隐藏
+  display.setCursor(0, 36);
+  if (show_password) {
+    display.printf("AP PW: %s", ap_pass.c_str());
+  } else {
+    display.printf("AP PW: ********");
+  }
+
+  // 行 6: 简单测速显示
+  display.setCursor(0, 50);
+  display.printf("DL: %.1f KB/s", last_download_speed_kbps);
+
+  display.display();
+}
+
+// 简单的周期性测速任务（非阻塞实现的简单版本）
+unsigned long lastSpeedTest = 0;
+const unsigned long SPEEDTEST_INTERVAL_MS = 30000; // 30s
+void maybeDoSpeedTest() {
+  if (!enable_speedtest) return;
+  if (millis() - lastSpeedTest < SPEEDTEST_INTERVAL_MS) return;
+  lastSpeedTest = millis();
+  if (upstream_ssid.length() == 0 || WiFi.status() != WL_CONNECTED) {
+    last_download_speed_kbps = 0.0;
+    return;
+  }
+  // 为不阻塞主循环过久，这里在一个简单实现中做同步测速（如需更复杂可用任务/线程）
+  Serial.println("Starting quick speedtest...");
+  // 使用 HTTPClient 的头文件
+  // 要求在顶部 include <HTTPClient.h>
+  // 我们在这里动态 include（确保库可用）
+  #include <HTTPClient.h>
+  last_download_speed_kbps = doSpeedTest(speedtest_url);
+  Serial.printf("Speedtest: %.2f KB/s\n", last_download_speed_kbps);
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  // 初始化 OLED I2C
+  Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN);
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("SSD1306 allocation failed");
+    // 仍然继续运行，但不显示
+  } else {
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(0,0);
+    display.println("ESP32 Repeater");
+    display.display();
+  }
+
+  // 加载配置
+  loadConfig();
+
+  // 启动 WiFi AP（先启动 AP 再尝试连接上游，这样配置页始终可访问）
+  WiFi.mode(WIFI_MODE_APSTA);
+  startSoftAP();
+
+  // 启动 STA 连接上游（如果配置了上游）
+  if (upstream_ssid.length() > 0) {
+    startStation();
+  } else {
+    Serial.println("No upstream network configured; in AP-only mode.");
+  }
+
+  lastDisplayUpdate = millis();
+}
+
+void loop() {
+  server.handleClient();
+
+  // 定期更新显示
+  if (millis() - lastDisplayUpdate >= DISPLAY_UPDATE_MS) {
+    lastDisplayUpdate = millis();
+    updateDisplay();
+  }
+
+  // 周期性测速（如果启用）
+  maybeDoSpeedTest();
+
+  // 如果客户端数量发生变化，打印到串口
+  int c = WiFi.softAPgetStationNum();
+  if (c != last_station_count) {
+    Serial.printf("SoftAP clients: %d\n", c);
+    last_station_count = c;
+  }
+
+  // 简单延时以减小 CPU 占用
+  delay(10);
+}
